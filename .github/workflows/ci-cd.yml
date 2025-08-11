@@ -1,0 +1,277 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'int'
+        type: choice
+        options:
+          - int
+          - e2e
+          - prod
+
+env:
+  NODE_VERSION: '18'
+  TERRAFORM_VERSION: '1.5.0'
+  AZURE_CLI_VERSION: '2.50.0'
+
+jobs:
+  # Build and Test Stage
+  build-and-test:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      image-tag: ${{ steps.version.outputs.image-tag }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run linting
+        run: npm run lint
+
+      - name: Run unit tests
+        run: npm run test:unit
+        env:
+          CI: true
+
+      - name: Run security scan
+        run: npm run security:scan
+
+      - name: Build application
+        run: npm run build
+
+      - name: Generate version
+        id: version
+        run: |
+          VERSION=$(date +%Y%m%d)-${GITHUB_SHA:0:7}
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "image-tag=azure-ai-mcp-server:$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-artifacts
+          path: |
+            build/
+            package.json
+            package-lock.json
+          retention-days: 30
+
+  # Security Scanning
+  security-scan:
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+
+      - name: Upload Trivy scan results
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+      - name: Run CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          languages: typescript
+
+  # Docker Build
+  docker-build:
+    runs-on: ubuntu-latest
+    needs: [build-and-test, security-scan]
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: build-artifacts
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Azure Container Registry
+        uses: azure/docker-login@v1
+        with:
+          login-server: ${{ secrets.ACR_LOGIN_SERVER }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ secrets.ACR_LOGIN_SERVER }}/${{ needs.build-and-test.outputs.image-tag }}
+            ${{ secrets.ACR_LOGIN_SERVER }}/azure-ai-mcp-server:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # Deploy to Integration Environment
+  deploy-int:
+    runs-on: ubuntu-latest
+    needs: [build-and-test, docker-build]
+    if: github.ref == 'refs/heads/develop' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'int')
+    environment: integration
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Deploy Infrastructure
+        working-directory: terraform/environments/int
+        run: |
+          terraform init -backend-config="storage_account_name=${{ secrets.TF_STATE_STORAGE_ACCOUNT }}"
+          terraform plan -var="image_tag=${{ needs.build-and-test.outputs.version }}"
+          terraform apply -auto-approve -var="image_tag=${{ needs.build-and-test.outputs.version }}"
+
+      - name: Run Integration Tests
+        run: npm run test:integration
+        env:
+          AZURE_OPENAI_ENDPOINT: ${{ secrets.INT_AZURE_OPENAI_ENDPOINT }}
+          AZURE_OPENAI_API_KEY: ${{ secrets.INT_AZURE_OPENAI_API_KEY }}
+          AZURE_COGNITIVE_SERVICES_ENDPOINT: ${{ secrets.INT_AZURE_COGNITIVE_SERVICES_ENDPOINT }}
+          AZURE_COGNITIVE_SERVICES_KEY: ${{ secrets.INT_AZURE_COGNITIVE_SERVICES_KEY }}
+
+  # Deploy to E2E Environment
+  deploy-e2e:
+    runs-on: ubuntu-latest
+    needs: [build-and-test, docker-build, deploy-int]
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'e2e')
+    environment: e2e
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Deploy Infrastructure
+        working-directory: terraform/environments/e2e
+        run: |
+          terraform init -backend-config="storage_account_name=${{ secrets.TF_STATE_STORAGE_ACCOUNT }}"
+          terraform plan -var="image_tag=${{ needs.build-and-test.outputs.version }}"
+          terraform apply -auto-approve -var="image_tag=${{ needs.build-and-test.outputs.version }}"
+
+      - name: Run E2E Tests
+        run: npm run test:e2e
+        env:
+          AZURE_OPENAI_ENDPOINT: ${{ secrets.E2E_AZURE_OPENAI_ENDPOINT }}
+          AZURE_OPENAI_API_KEY: ${{ secrets.E2E_AZURE_OPENAI_API_KEY }}
+          AZURE_COGNITIVE_SERVICES_ENDPOINT: ${{ secrets.E2E_AZURE_COGNITIVE_SERVICES_ENDPOINT }}
+          AZURE_COGNITIVE_SERVICES_KEY: ${{ secrets.E2E_AZURE_COGNITIVE_SERVICES_KEY }}
+
+      - name: Run Chaos Engineering Tests
+        run: npm run chaos:test
+        env:
+          AZURE_CHAOS_STUDIO_ENDPOINT: ${{ secrets.E2E_AZURE_CHAOS_STUDIO_ENDPOINT }}
+          AZURE_CHAOS_STUDIO_KEY: ${{ secrets.E2E_AZURE_CHAOS_STUDIO_KEY }}
+
+  # Deploy to Production
+  deploy-prod:
+    runs-on: ubuntu-latest
+    needs: [build-and-test, docker-build, deploy-e2e]
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'prod')
+    environment: production
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Deploy Infrastructure (Blue-Green)
+        working-directory: terraform/environments/prod
+        run: |
+          terraform init -backend-config="storage_account_name=${{ secrets.TF_STATE_STORAGE_ACCOUNT }}"
+          terraform plan -var="image_tag=${{ needs.build-and-test.outputs.version }}" -var="deployment_slot=green"
+          terraform apply -auto-approve -var="image_tag=${{ needs.build-and-test.outputs.version }}" -var="deployment_slot=green"
+
+      - name: Health Check
+        run: |
+          sleep 60
+          curl -f ${{ secrets.PROD_HEALTH_CHECK_URL }}/health || exit 1
+
+      - name: Switch Traffic (Blue-Green)
+        working-directory: terraform/environments/prod
+        run: |
+          terraform apply -auto-approve -var="image_tag=${{ needs.build-and-test.outputs.version }}" -var="deployment_slot=blue" -var="switch_traffic=true"
+
+      - name: Post-Deployment Verification
+        run: |
+          sleep 30
+          curl -f ${{ secrets.PROD_HEALTH_CHECK_URL }}/health || exit 1
+
+  # Notification
+  notify:
+    runs-on: ubuntu-latest
+    needs: [deploy-prod]
+    if: always()
+    
+    steps:
+      - name: Notify Teams
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          channel: '#deployments'
+          webhook_url: ${{ secrets.SLACK_WEBHOOK }}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK }}
